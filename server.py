@@ -9,7 +9,7 @@ from storage import Database
 
 ACTIONS = {
     'identity', 'create', 'slots', 'slot', 'quote', 'reserve', 'cancel',
-    'my_orders', 'close', 'finish', 'payment', 'report', 'pending', 'acknowledge',
+    'my_orders', 'close', 'preview_settlement', 'finish', 'payment', 'report', 'pending', 'acknowledge',
 }
 
 

@@ -2,7 +2,7 @@
 
 import time
 
-from storage import ORDER_DETAILS, remaining
+from storage import ORDER_DETAILS, SLOT_LIST, remaining
 
 
 class RuleError(ValueError):
@@ -96,7 +96,8 @@ class Purchases:
 
     def _slot_view(self, db, slot):
         result = dict(slot)
-        result['remaining'] = remaining(db, slot['id'], slot['capacity'])
+        if 'remaining' not in result:
+            result['remaining'] = remaining(db, slot['id'], slot['capacity'])
         result['accepting'] = slot['status'] == 'open' and slot['deadline'] > self.clock()
         return result
 
@@ -104,9 +105,9 @@ class Purchases:
         with self.db.transaction() as db:
             if owned:
                 self._organizer(actor)
-                rows = db.execute('SELECT * FROM slots WHERE organizer_id = ? ORDER BY id DESC', (actor,))
+                rows = db.execute(SLOT_LIST + ' WHERE s.organizer_id = ? GROUP BY s.id ORDER BY s.id DESC', (actor,))
             else:
-                rows = db.execute("SELECT * FROM slots WHERE status = 'open' AND deadline > ? ORDER BY id DESC", (self.clock(),))
+                rows = db.execute(SLOT_LIST + " WHERE s.status = 'open' AND s.deadline > ? GROUP BY s.id ORDER BY s.id DESC", (self.clock(),))
             return [self._slot_view(db, row) for row in rows]
 
     def slot(self, actor, name, slot_id):
@@ -159,21 +160,31 @@ class Purchases:
             self._queue(db, slot_id, 'closed')
             return True
 
-    def finish(self, actor, name, slot_id, expense, reward):
+    def _settlement(self, db, actor, slot_id, expense, reward):
         self._organizer(actor)
         integer(expense, 'Расходы в копейках', 0)
         integer(reward, 'Вознаграждение в копейках', 0)
+        slot = self._slot(db, slot_id, actor)
+        if slot['status'] != 'closed':
+            raise RuleError('Сначала закройте запись. Итоги можно сохранить один раз.')
+        orders = db.execute('SELECT id, quantity FROM orders WHERE slot_id = ? AND canceled = 0 ORDER BY id', (slot_id,)).fetchall()
+        if not orders and (expense or reward):
+            raise RuleError('Для распределения расходов нужна хотя бы одна заявка.')
+        expenses = split_money(expense, orders)
+        rewards = split_money(reward, orders)
+        shares = [(expenses[o['id']], rewards[o['id']], o['id']) for o in orders]
+        goods = sum(o['quantity'] for o in orders) * slot['price']
+        return {'goods': goods, 'expense': expense, 'reward': reward, 'total': goods + expense + reward}, shares
+
+    def preview_settlement(self, actor, name, slot_id, expense, reward):
+        with self.db.transaction() as db:
+            totals, _ = self._settlement(db, actor, slot_id, expense, reward)
+            return totals
+
+    def finish(self, actor, name, slot_id, expense, reward):
         with self.db.transaction(write=True) as db:
-            slot = self._slot(db, slot_id, actor)
-            if slot['status'] != 'closed':
-                raise RuleError('Сначала закройте запись. Итоги можно сохранить один раз.')
-            orders = db.execute('SELECT id, quantity FROM orders WHERE slot_id = ? AND canceled = 0 ORDER BY id', (slot_id,)).fetchall()
-            if not orders and (expense or reward):
-                raise RuleError('Для распределения расходов нужна хотя бы одна заявка.')
-            expenses = split_money(expense, orders)
-            rewards = split_money(reward, orders)
-            db.executemany('UPDATE orders SET expense = ?, reward = ? WHERE id = ?',
-                           [(expenses[row['id']], rewards[row['id']], row['id']) for row in orders])
+            _, shares = self._settlement(db, actor, slot_id, expense, reward)
+            db.executemany('UPDATE orders SET expense = ?, reward = ? WHERE id = ?', shares)
             db.execute("UPDATE slots SET status = 'finished', expense = ?, reward = ? WHERE id = ?", (expense, reward, slot_id))
             self._queue(db, slot_id, 'finished')
             return True

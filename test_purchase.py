@@ -7,8 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 
-from bot import money_input, number_input
-from demo import run_demo
+from bot import Conversation, money_input, number_input
+from demo import LocalTelegram, run_demo
 from service import Purchases, RuleError, split_money
 from storage import Database
 
@@ -107,6 +107,65 @@ class PurchaseTests(unittest.TestCase):
         self.assertEqual(rows[1][-4:], ['30,00', '250,00', '250,00', '0,00'])
         self.assertEqual(rows[-1][3:], ['6', '600,00', '60,01', '90,01', '750,02', '350,00', '400,02'])
         self.assertTrue(any(chat == 3 and 'Итоги рассчитаны' in text for chat, text in messages))
+
+    def test_preview_does_not_change_settlement(self):
+        self.reserve(2, 2)
+        self.reserve(3, 4)
+        self.service.close(1, '1', self.slot)
+        before = self.service.pending(0, 'bot')
+        preview = self.service.preview_settlement(1, '1', self.slot, 6001, 9001)
+        self.assertEqual(preview['total'], 75002)
+        self.assertEqual(self.service.my_orders(2, '2')[0]['expense'], 0)
+        self.assertEqual(self.service.slot(1, '1', self.slot)['status'], 'closed')
+        self.assertEqual(self.service.pending(0, 'bot'), before)
+        self.service.finish(1, '1', self.slot, 6001, 9001)
+        totals = self.service.report(1, '1', self.slot)['totals']
+        self.assertEqual(preview, {key: totals[key] for key in preview})
+
+    def test_list_matches_card_for_empty_active_and_canceled(self):
+        other = self.service.create(5, 'Другой', 'Кофе', 9, 5000, 200)
+        def verify(expected):
+            public = {row['id']: row['remaining'] for row in self.service.slots(2, '2')}
+            owned = self.service.slots(1, '1', owned=True)
+            self.assertEqual(public, {self.slot: expected, other: 9})
+            self.assertEqual([row['id'] for row in owned], [self.slot])
+            self.assertEqual(self.service.slot(2, '2', self.slot)['remaining'], public[self.slot])
+        verify(6)
+        self.reserve(2, 3)
+        verify(3)
+        self.service.cancel(2, '2', self.slot)
+        verify(6)
+
+    def test_old_confirmation_is_rejected(self):
+        transport = LocalTelegram(verbose=False)
+        def call(action, actor, name, **parameters):
+            return getattr(self.service, action)(actor, name, **parameters)
+        app = Conversation(call, transport)
+        user = {'id': 2, 'first_name': 'Алиса'}
+        message = {'chat': {'id': 2, 'type': 'private'}, 'from': user}
+        def click(action):
+            app.handle({'callback_query': {'message': message, 'from': user, 'data': action, 'id': 'x'}})
+        def enter(text):
+            app.handle({'message': {**message, 'text': text}, 'update_id': 1})
+        click(f'qty:{self.slot}')
+        enter('3')
+        old = transport.last[2][0]['callback_data']
+        enter('2')
+        current = transport.last[2][0]['callback_data']
+        click(old)
+        self.assertIn('устарело', transport.messages[-1][1])
+        self.assertEqual(self.service.my_orders(2, '2'), [])
+        click(current)
+        self.assertEqual(self.service.my_orders(2, '2')[0]['quantity'], 2)
+
+    def test_restart_preserves_payment(self):
+        order = self.reserve(2, 1)
+        self.service.close(1, '1', self.slot)
+        self.service.finish(1, '1', self.slot, 0, 0)
+        self.service.payment(1, '1', self.slot, order['id'], 5000, 'p')
+        reopened = Purchases(Database(self.database.path), {1}, lambda: self.now)
+        row, = reopened.my_orders(2, '2')
+        self.assertEqual((row['quantity'], row['paid'], row['due']), (1, 5000, 5000))
 
 
 if __name__ == '__main__':

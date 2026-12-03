@@ -97,6 +97,7 @@ def run_demo(verbose=True):
                 click(1, 'Рассчитать')
                 step(1, '60,01')
                 step(1, '90,01')
+                click(1, 'Сохранить итоги')
                 app.deliver_notices()
                 click(1, 'К закупке')
                 click(1, 'Учесть')

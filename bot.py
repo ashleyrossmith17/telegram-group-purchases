@@ -149,7 +149,12 @@ class Conversation:
                 else:
                     self.input(actor, value, api, send, update['update_id'])
         except (ClientError, ValueError) as error:
-            send(str(error), keyboard([('В меню', 'menu')]))
+            rows = []
+            form = self.forms.get(actor, {})
+            if form.get('kind') == 'quantity':
+                slot_id = form['slot']
+                rows.append([('Ввести заново', f'qty:{slot_id}'), ('Карточка', f'view:{slot_id}')])
+            send(str(error), keyboard(*rows, [('В меню', 'menu')]))
 
     def menu(self, api, send):
         info = api('identity')
@@ -160,9 +165,17 @@ class Conversation:
 
     def action(self, actor, action, api, send, chat):
         kind, *parts = action.split(':')
+        if kind == 'settle':
+            form = self.forms.get(actor, {})
+            if form.get('kind') != 'finish' or len(parts) != 1 or form.get('nonce') != parts[0]:
+                raise ValueError('Этот расчёт устарел. Откройте закупку заново.')
+            api('finish', slot_id=form['slot'], expense=form['expense'], reward=form['reward'])
+            self.forms.pop(actor, None)
+            send('Итоги рассчитаны.', keyboard([('К закупке', f"manage:{form['slot']}")]))
+            return
         if kind == 'confirm':
             form = self.forms.get(actor, {})
-            if len(parts) != 1 or form.get('nonce') != parts[0]:
+            if form.get('kind') != 'quantity' or len(parts) != 1 or form.get('nonce') != parts[0]:
                 raise ValueError('Это подтверждение устарело. Начните оформление заново.')
             order = api('reserve', slot_id=form['slot'], quantity=form['quantity'])
             self.forms.pop(actor, None)
@@ -308,6 +321,7 @@ class Conversation:
             send(f"{quantity} шт. · {rubles(quote['goods'])} ₽ за товар.\nРасходы уточняются после закрытия.",
                  keyboard([('Подтвердить', f"confirm:{form['nonce']}"), ('В меню', 'menu')]))
         elif kind == 'finish':
+            form.pop('nonce', None)
             amount = money_input(value)
             if amount > 10**10:
                 raise ValueError('Допустимая сумма — до 100 000 000 ₽.')
@@ -315,9 +329,11 @@ class Conversation:
                 form['expense'] = amount
                 send('Введите вознаграждение организатора в рублях. При необходимости введите 0.')
             else:
-                api('finish', slot_id=form['slot'], expense=form['expense'], reward=amount)
-                self.forms.pop(actor, None)
-                send('Итоги рассчитаны.', keyboard([('К закупке', f"manage:{form['slot']}")]))
+                totals = api('preview_settlement', slot_id=form['slot'], expense=form['expense'], reward=amount)
+                form.update(reward=amount, nonce=secrets.token_hex(6))
+                send(f"Проверьте расчёт. Товар {rubles(totals['goods'])} ₽, расходы {rubles(totals['expense'])} ₽, "
+                     f"вознаграждение {rubles(amount)} ₽. Всего {rubles(totals['total'])} ₽.",
+                     keyboard([('Сохранить итоги', f"settle:{form['nonce']}"), ('В меню', 'menu')]))
         elif kind == 'pay':
             due = api('payment', slot_id=form['slot'], order_id=form['order'], amount=money_input(value),
                       receipt=f'tg:{actor}:{update_id}')

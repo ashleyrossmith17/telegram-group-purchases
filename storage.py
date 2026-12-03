@@ -42,3 +42,10 @@ ORDER_DETAILS = '''
            COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.id), 0) AS paid
     FROM orders o JOIN slots s ON s.id = o.slot_id JOIN users u ON u.id = o.user_id
 '''
+
+
+SLOT_LIST = '''
+    SELECT s.*, s.capacity - COALESCE(SUM(o.quantity), 0) AS remaining
+    FROM slots AS s
+    LEFT JOIN orders AS o ON o.slot_id = s.id AND o.canceled = 0
+'''
