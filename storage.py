@@ -1,7 +1,7 @@
 """Connections, transaction boundaries and queries shared by the service."""
 
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -9,8 +9,31 @@ class Database:
     def __init__(self, path):
         self.path = path
         schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
-        with self.transaction() as connection:
-            connection.executescript(schema)
+        with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as connection:
+            # Rebuild the two tables whose allowed statuses changed as one atomic update.
+            connection.execute('PRAGMA foreign_keys = OFF')
+            connection.execute('BEGIN IMMEDIATE')
+            columns = {r[1] for r in connection.execute('PRAGMA table_info(slots)')}
+            upgrade = bool(columns) and 'unit_expense' not in columns
+            if upgrade:
+                for table in ('slots', 'notices'):
+                    connection.execute(f'CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}')
+                    connection.execute(f'DROP TABLE {table}')
+            statement = ''
+            for line in schema.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    connection.execute(statement)
+                    statement = ''
+            if upgrade:
+                connection.execute("""INSERT INTO slots
+                    (id, organizer_id, product, capacity, price, deadline, status, expense, reward, unit_expense)
+                    SELECT id, organizer_id, product, capacity, price, deadline, status, expense, reward,
+                           CASE WHEN status = 'finished' THEN NULL ELSE 0 END FROM saved_slots""")
+                connection.execute('INSERT INTO notices SELECT * FROM saved_notices')
+                if connection.execute('PRAGMA foreign_key_check').fetchone():
+                    raise sqlite3.IntegrityError('Не удалось проверить связи при обновлении базы.')
+            connection.commit()
 
     @contextmanager
     def transaction(self, write=False):

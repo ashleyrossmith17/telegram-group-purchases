@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 from client import Client, ClientError
 
 MOSCOW = timezone(timedelta(hours=3))
-STATUSES = {'open': 'Идёт запись', 'closed': 'Запись закрыта', 'finished': 'Итоги рассчитаны'}
+STATUSES = {'open': 'Идёт запись', 'closed': 'Запись закрыта', 'finished': 'Итоги рассчитаны',
+            'canceled': 'Закупка отменена. Платить не нужно'}
 
 
 def rubles(cents):
@@ -169,7 +170,7 @@ class Conversation:
             form = self.forms.get(actor, {})
             if form.get('kind') != 'finish' or len(parts) != 1 or form.get('nonce') != parts[0]:
                 raise ValueError('Этот расчёт устарел. Откройте закупку заново.')
-            api('finish', slot_id=form['slot'], expense=form['expense'], reward=form['reward'])
+            api('finish', slot_id=form['slot'])
             self.forms.pop(actor, None)
             send('Итоги рассчитаны.', keyboard([('К закупке', f"manage:{form['slot']}")]))
             return
@@ -179,7 +180,7 @@ class Conversation:
                 raise ValueError('Это подтверждение устарело. Начните оформление заново.')
             order = api('reserve', slot_id=form['slot'], quantity=form['quantity'])
             self.forms.pop(actor, None)
-            send(f"Заявка №{order['id']} сохранена. Товаров на {rubles(order['goods'])} ₽.",
+            send(f"Заказ №{order['id']} принят. Всего за {order['quantity']} шт.: {rubles(order['total'])} ₽.",
                  keyboard([('Мои заявки', 'orders'), ('В меню', 'menu')]))
             return
 
@@ -203,7 +204,17 @@ class Conversation:
                 raise ValueError('Действие доступно организатору.')
             self.forms[actor] = {'kind': 'new', 'fields': []}
             send('Введите название товара. Для выхода используйте /cancel.')
-        elif kind in ('view', 'manage', 'qty', 'order', 'cancel', 'drop', 'close', 'finish', 'report', 'paylist', 'pay') and parts:
+        elif kind in ('ask', 'reply') and len(parts) == 1:
+            target = int(parts[0])
+            if kind == 'ask':
+                route = api('contact', slot_id=target)
+            else:
+                route = api('reply_contact', dialog_id=target)
+            self.forms[actor] = {'kind': kind, 'target': target}
+            send(f"Закупка «{route['product']}». Введите сообщение одним текстом. "
+                 "Бот передаст его собеседнику. Для выхода — /cancel.")
+        elif kind in ('view', 'manage', 'qty', 'order', 'cancel', 'drop', 'close', 'finish', 'report',
+                      'paylist', 'pay', 'void', 'voidyes') and parts:
             self.slot_action(actor, kind, int(parts[0]), parts[1:], api, send, chat)
         else:
             self.menu(api, send)
@@ -230,9 +241,21 @@ class Conversation:
                     'open': [('Закрыть запись', f'close:{slot_id}')],
                     'closed': [('Рассчитать итоги', f'finish:{slot_id}')],
                     'finished': [('Ведомость CSV', f'report:{slot_id}'), ('Учесть платёж', f'paylist:{slot_id}')],
+                    'canceled': [],
                 }
-                rows.append(commands[slot['status']])
-            send(f"№{slot_id} {slot['product']}\n{status}\nЦена: {rubles(slot['price'])} ₽/шт.\n"
+                if commands[slot['status']]:
+                    rows.append(commands[slot['status']])
+                if slot['status'] in ('open', 'closed'):
+                    rows.append([('Отменить закупку', f'void:{slot_id}')])
+            if kind == 'view':
+                rows.append([('Написать закупщику', f'ask:{slot_id}')])
+            if slot['unit_total'] is None:
+                price = f"Архивная закупка. Товар: {rubles(slot['price'])} ₽/шт. Сумма заказа — в заявке."
+            else:
+                price = (f"Цена за 1 шт.: {rubles(slot['unit_total'])} ₽\n"
+                         f"Товар — {rubles(slot['price'])} ₽, доставка — {rubles(slot['unit_expense'])} ₽, "
+                         f"закупщику за работу — {rubles(slot['unit_reward'])} ₽.")
+            send(f"№{slot_id} {slot['product']}\n{status}\n{price}\n"
                  f"Свободно: {slot['remaining']} из {slot['capacity']} шт.\nЗапись до {deadline} МСК.",
                  keyboard(*rows, back))
         elif kind == 'qty':
@@ -242,18 +265,21 @@ class Conversation:
             order = next((o for o in api('my_orders') if o['slot_id'] == slot_id), None)
             if not order:
                 raise ValueError('Заявка не найдена.')
-            status = 'Отменена' if order['canceled'] else STATUSES[order['status']]
+            status = 'Заявка отменена' if order['canceled'] else STATUSES[order['status']]
+            if order['status'] == 'canceled':
+                status = STATUSES['canceled']
             slot = api('slot', slot_id=slot_id)
             if not order['canceled'] and slot['status'] == 'open' and not slot['accepting']:
                 status = 'Срок записи истёк'
             rows = []
             if not order['canceled'] and slot['accepting']:
                 rows.append([('Изменить', f'qty:{slot_id}'), ('Отменить', f'cancel:{slot_id}')])
+            rows.append([('Написать закупщику', f'ask:{slot_id}')])
             if order['status'] == 'finished' and not order['canceled']:
                 amounts = (f"Начислено {rubles(order['total'])} ₽\nОплачено {rubles(order['paid'])} ₽\n"
                            f"К оплате {rubles(order['due'])} ₽")
             else:
-                amounts = f"Стоимость товара {rubles(order['goods'])} ₽"
+                amounts = f"Сумма заказа {rubles(order['total'])} ₽"
             send(f"Заявка №{order['id']} · {order['product']}\n{status}\n"
                  f"{order['quantity']} шт.\n{amounts}", keyboard(*rows, back))
         elif kind == 'cancel':
@@ -265,8 +291,19 @@ class Conversation:
             api('close', slot_id=slot_id)
             send('Запись закрыта.', keyboard([('К закупке', f'manage:{slot_id}')], back))
         elif kind == 'finish':
-            self.forms[actor] = {'kind': 'finish', 'slot': slot_id}
-            send('Введите дополнительные расходы в рублях. Если расходов нет, введите 0.')
+            totals = api('preview_settlement', slot_id=slot_id)
+            nonce = secrets.token_hex(6)
+            self.forms[actor] = {'kind': 'finish', 'slot': slot_id, 'nonce': nonce}
+            send(f"По принятым заказам: товар {rubles(totals['goods'])} ₽, доставка {rubles(totals['expense'])} ₽, "
+                 f"закупщику за работу {rubles(totals['reward'])} ₽. Всего {rubles(totals['total'])} ₽.",
+                 keyboard([('Сохранить итоги', f'settle:{nonce}')], back))
+        elif kind == 'void':
+            send('Отменить всю закупку? Все заявки будут отменены. Участники получат уведомление.',
+                 keyboard([('Да, отменить закупку', f'voidyes:{slot_id}'), ('Назад', f'manage:{slot_id}')]))
+        elif kind == 'voidyes':
+            api('cancel_slot', slot_id=slot_id)
+            send('Закупка отменена. Если условия изменились, можно открыть новую закупку.',
+                 keyboard([('Создать закупку', 'new')], back))
         elif kind in ('report', 'paylist'):
             report = api('report', slot_id=slot_id)
             if kind == 'report':
@@ -301,16 +338,28 @@ class Conversation:
                 if quantity > 1_000_000:
                     raise ValueError('Максимальный объём — 1 000 000 шт.')
                 fields.append(quantity)
-                send('Введите цену за единицу в рублях.')
+                send('Сколько у поставщика стоит 1 штука? Введите цену товара в рублях.')
             elif len(fields) == 2:
                 price = money_input(value)
                 if not 1 <= price <= 10**10:
                     raise ValueError('Цена должна быть от 0,01 до 100 000 000 ₽.')
                 fields.append(price)
-                send('Введите срок по Москве в формате ДД.ММ.ГГГГ ЧЧ:ММ.')
+                send('Сколько добавить за доставку одной штуки? Если доставка бесплатная, введите 0.')
+            elif len(fields) in (3, 4):
+                amount = money_input(value)
+                if amount > 10**10:
+                    raise ValueError('Допустимая сумма — до 100 000 000 ₽ за штуку.')
+                fields.append(amount)
+                if len(fields) == 4:
+                    send('Сколько вы берёте за свою работу с одной штуки? Если бесплатно, введите 0.')
+                else:
+                    total = sum(fields[2:5])
+                    send(f'Покупатель заплатит {rubles(total)} ₽ за 1 шт. Эта цена фиксируется при публикации. '
+                         'Введите срок записи по Москве в формате ДД.ММ.ГГГГ ЧЧ:ММ. Для выхода — /cancel.')
             else:
-                product, capacity, price = fields
-                slot = api('create', product=product, capacity=capacity, price=price, deadline=deadline_input(value))
+                product, capacity, price, unit_expense, unit_reward = fields
+                slot = api('create', product=product, capacity=capacity, price=price,
+                           deadline=deadline_input(value), unit_expense=unit_expense, unit_reward=unit_reward)
                 self.forms.pop(actor, None)
                 send(f'Закупка №{slot} открыта.', keyboard([('К закупке', f'manage:{slot}')]))
         elif kind == 'quantity':
@@ -318,22 +367,26 @@ class Conversation:
             quantity = number_input(value)
             quote = api('quote', slot_id=form['slot'], quantity=quantity)
             form.update(quantity=quantity, nonce=secrets.token_hex(6))
-            send(f"{quantity} шт. · {rubles(quote['goods'])} ₽ за товар.\nРасходы уточняются после закрытия.",
-                 keyboard([('Подтвердить', f"confirm:{form['nonce']}"), ('В меню', 'menu')]))
-        elif kind == 'finish':
-            form.pop('nonce', None)
-            amount = money_input(value)
-            if amount > 10**10:
-                raise ValueError('Допустимая сумма — до 100 000 000 ₽.')
-            if 'expense' not in form:
-                form['expense'] = amount
-                send('Введите вознаграждение организатора в рублях. При необходимости введите 0.')
+            send(f"За {quantity} шт. вы заплатите {rubles(quote['total'])} ₽. Доставка и работа закупщика уже включены.",
+                 keyboard([(f"Подтвердить за {rubles(quote['total'])} ₽", f"confirm:{form['nonce']}"), ('В меню', 'menu')]))
+        elif kind in ('ask', 'reply'):
+            if not 1 <= len(value) <= 1500:
+                raise ValueError('Введите сообщение длиной от 1 до 1500 символов.')
+            if kind == 'ask':
+                route = api('contact', slot_id=form['target'])
+                sender = 'Вопрос покупателя'
+                button = ('Ответить покупателю', f"reply:{route['dialog_id']}")
             else:
-                totals = api('preview_settlement', slot_id=form['slot'], expense=form['expense'], reward=amount)
-                form.update(reward=amount, nonce=secrets.token_hex(6))
-                send(f"Проверьте расчёт. Товар {rubles(totals['goods'])} ₽, расходы {rubles(totals['expense'])} ₽, "
-                     f"вознаграждение {rubles(amount)} ₽. Всего {rubles(totals['total'])} ₽.",
-                     keyboard([('Сохранить итоги', f"settle:{form['nonce']}"), ('В меню', 'menu')]))
+                route = api('reply_contact', dialog_id=form['target'])
+                sender = 'Ответ закупщика'
+                button = ('Написать закупщику', f"ask:{route['slot_id']}")
+            try:
+                self.telegram.send(route['recipient'], f"{sender} по закупке «{route['product']}»:\n\n{value}",
+                                   keyboard([button]))
+            except TelegramError:
+                raise ValueError('Telegram не подтвердил доставку. Попробуйте позже.') from None
+            self.forms.pop(actor, None)
+            send('Сообщение отправлено.', keyboard([('В меню', 'menu')]))
         elif kind == 'pay':
             due = api('payment', slot_id=form['slot'], order_id=form['order'], amount=money_input(value),
                       receipt=f'tg:{actor}:{update_id}')

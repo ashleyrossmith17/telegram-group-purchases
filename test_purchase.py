@@ -9,7 +9,7 @@ from threading import Barrier
 
 from bot import Conversation, money_input, number_input
 from demo import LocalTelegram, run_demo
-from service import Purchases, RuleError, split_money
+from service import Purchases, RuleError
 from storage import Database
 
 
@@ -20,7 +20,7 @@ class PurchaseTests(unittest.TestCase):
         self.database = Database(Path(folder.name) / 'test.sqlite3')
         self.now = 100
         self.service = Purchases(self.database, {1, 5}, lambda: self.now)
-        self.slot = self.service.create(1, 'Организатор', 'Чай', 6, 10_000, 200)
+        self.slot = self.service.create(1, 'Организатор', 'Чай', 6, 10_000, 200, 1_000, 1_000)
 
     def reserve(self, actor, qty):
         return self.service.reserve(actor, str(actor), self.slot, qty)
@@ -72,20 +72,32 @@ class PurchaseTests(unittest.TestCase):
                 self.service.close(actor, str(actor), self.slot)
         self.assertEqual(self.service.slot(1, '1', self.slot)['status'], 'open')
 
-    def test_shares_preserve_cents_with_tie_break(self):
-        rows = [{'id': 8, 'quantity': 1}, {'id': 3, 'quantity': 1}, {'id': 9, 'quantity': 1}]
-        self.assertEqual(split_money(100, rows), {8: 33, 3: 34, 9: 33})
+    def test_fixed_price_before_and_after_other_buyer_leaves(self):
+        card = self.service.slot(2, 'Алиса', self.slot)
+        self.assertEqual(card['unit_total'], 12000)
+        self.assertEqual(self.service.quote(2, 'Алиса', self.slot, 2)['total'], 24000)
+        order = self.reserve(2, 2)
+        self.assertEqual((order['goods'], order['expense'], order['reward'], order['total']),
+                         (20000, 2000, 2000, 24000))
+        self.reserve(3, 4)
+        self.service.cancel(3, '3', self.slot)
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.database.transaction(write=True) as db:
+                db.execute('UPDATE slots SET unit_reward = 50000 WHERE id = ?', (self.slot,))
+        self.service.close(1, '1', self.slot)
+        self.service.finish(1, '1', self.slot)
+        self.assertEqual(self.service.report(1, '1', self.slot)['totals']['total'], 24000)
 
     def test_payment_replay_and_overpayment(self):
         order = self.reserve(2, 2)
         self.service.close(1, '1', self.slot)
-        self.service.finish(1, '1', self.slot, 0, 0)
+        self.service.finish(1, '1', self.slot)
         for _ in range(2):
-            self.assertEqual(self.service.payment(1, '1', self.slot, order['id'], 5000, 'receipt-1'), 15000)
+            self.assertEqual(self.service.payment(1, '1', self.slot, order['id'], 5000, 'receipt-1'), 19000)
         with self.assertRaisesRegex(RuleError, 'превышает'):
-            self.service.payment(1, '1', self.slot, order['id'], 15001, 'receipt-2')
+            self.service.payment(1, '1', self.slot, order['id'], 19001, 'receipt-2')
         totals = self.service.report(1, '1', self.slot)['totals']
-        self.assertEqual((totals['paid'], totals['due']), (5000, 15000))
+        self.assertEqual((totals['paid'], totals['due']), (5000, 19000))
 
     def test_foreign_keys_and_rollback(self):
         with self.assertRaises(sqlite3.IntegrityError):
@@ -104,8 +116,8 @@ class PurchaseTests(unittest.TestCase):
     def test_end_to_end_offline(self):
         content, messages = run_demo(verbose=False)
         rows = list(csv.reader(io.StringIO(content.decode('utf-8-sig')), delimiter=';'))
-        self.assertEqual(rows[1][-4:], ['30,00', '250,00', '250,00', '0,00'])
-        self.assertEqual(rows[-1][3:], ['6', '600,00', '60,01', '90,01', '750,02', '350,00', '400,02'])
+        self.assertEqual(rows[1][-4:], ['20,00', '240,00', '240,00', '0,00'])
+        self.assertEqual(rows[-1][3:], ['6', '600,00', '60,00', '60,00', '720,00', '340,00', '380,00'])
         self.assertTrue(any(chat == 3 and 'Итоги рассчитаны' in text for chat, text in messages))
 
     def test_preview_does_not_change_settlement(self):
@@ -113,12 +125,12 @@ class PurchaseTests(unittest.TestCase):
         self.reserve(3, 4)
         self.service.close(1, '1', self.slot)
         before = self.service.pending(0, 'bot')
-        preview = self.service.preview_settlement(1, '1', self.slot, 6001, 9001)
-        self.assertEqual(preview['total'], 75002)
-        self.assertEqual(self.service.my_orders(2, '2')[0]['expense'], 0)
+        preview = self.service.preview_settlement(1, '1', self.slot)
+        self.assertEqual(preview['total'], 72000)
+        self.assertEqual(self.service.my_orders(2, '2')[0]['expense'], 2000)
         self.assertEqual(self.service.slot(1, '1', self.slot)['status'], 'closed')
         self.assertEqual(self.service.pending(0, 'bot'), before)
-        self.service.finish(1, '1', self.slot, 6001, 9001)
+        self.service.finish(1, '1', self.slot)
         totals = self.service.report(1, '1', self.slot)['totals']
         self.assertEqual(preview, {key: totals[key] for key in preview})
 
@@ -161,11 +173,67 @@ class PurchaseTests(unittest.TestCase):
     def test_restart_preserves_payment(self):
         order = self.reserve(2, 1)
         self.service.close(1, '1', self.slot)
-        self.service.finish(1, '1', self.slot, 0, 0)
+        self.service.finish(1, '1', self.slot)
         self.service.payment(1, '1', self.slot, order['id'], 5000, 'p')
         reopened = Purchases(Database(self.database.path), {1}, lambda: self.now)
         row, = reopened.my_orders(2, '2')
-        self.assertEqual((row['quantity'], row['paid'], row['due']), (1, 5000, 5000))
+        self.assertEqual((row['quantity'], row['paid'], row['due']), (1, 5000, 7000))
+
+    def test_contact_before_reserving_and_reply_permissions(self):
+        route = self.service.contact(42, 'Покупатель', self.slot)
+        self.assertEqual(route['recipient'], 1)
+        self.assertEqual(self.service.my_orders(42, 'Покупатель'), [])
+        self.assertEqual(self.service.reply_contact(1, '1', route['dialog_id'])['recipient'], 42)
+        with self.assertRaises(RuleError):
+            self.service.reply_contact(5, 'Другой организатор', route['dialog_id'])
+
+    def test_cancel_slot_and_new_price_requires_new_order(self):
+        self.reserve(2, 2)
+        self.service.close(1, '1', self.slot)
+        with self.assertRaises(RuleError):
+            self.service.cancel_slot(5, 'Другой организатор', self.slot)
+        self.service.cancel_slot(1, '1', self.slot)
+        order, = self.service.my_orders(2, '2')
+        self.assertEqual((order['status'], order['canceled'], order['due']), ('canceled', 1, 0))
+        notices = self.service.pending(0, 'bot')
+        self.assertEqual([(n['user_id'], n['status']) for n in notices], [(2, 'canceled')])
+        with self.assertRaises(RuleError):
+            self.service.finish(1, '1', self.slot)
+        new = self.service.create(1, '1', 'Чай', 6, 10000, 200, 1000, 5000)
+        self.assertEqual(self.service.slot(2, '2', new)['remaining'], 6)
+        self.assertEqual(len(self.service.my_orders(2, '2')), 1)
+
+    def test_self_order_gets_only_organizer_confirmation(self):
+        self.reserve(1, 1)
+        self.reserve(2, 1)
+        self.service.close(1, '1', self.slot)
+        self.assertEqual([n['user_id'] for n in self.service.pending(0, 'bot')], [2])
+
+    def test_upgrade_preserves_old_orders_payments_and_notices(self):
+        path = self.database.path.with_name('before-upgrade.sqlite3')
+        connection = sqlite3.connect(path)
+        try:
+            fixture = Path(__file__).parent / 'fixtures' / 'schema_v1.sql'
+            connection.executescript(fixture.read_text(encoding='utf-8'))
+            connection.executescript("""
+                INSERT INTO users VALUES (1, 'Организатор'), (2, 'Покупатель');
+                INSERT INTO slots VALUES (1, 1, 'Архив', 6, 10000, 200, 'finished', 3000, 2000),
+                                         (2, 1, 'Открытый', 6, 10000, 200, 'open', 0, 0);
+                INSERT INTO orders VALUES (1, 1, 2, 2, 0, 3000, 2000), (2, 2, 2, 2, 0, 0, 0);
+                INSERT INTO payments VALUES (1, 1, 10000, 'v1', 42);
+                INSERT INTO notices VALUES (1, 1, 2, 'finished', 0);
+            """)
+        finally:
+            connection.close()
+        for _ in range(2):
+            app = Purchases(Database(path), {1}, lambda: 100)
+            self.assertIsNone(app.slot(2, '2', 1)['unit_total'])
+            self.assertEqual(app.report(1, '1', 1)['totals']['due'], 15000)
+            self.assertEqual(app.slot(2, '2', 2)['unit_total'], 10000)
+            self.assertEqual(app.slot(2, '2', 2)['remaining'], 4)
+            self.assertEqual(app.pending(0, 'bot')[0]['status'], 'finished')
+            with app.db.transaction() as db:
+                self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
 
 if __name__ == '__main__':
