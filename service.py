@@ -106,8 +106,9 @@ class Purchases:
         with self.db.transaction() as db:
             slot = self._slot(db, slot_id)
             self._quantity(db, slot, actor, quantity)
-            total = quantity * (slot['price'] + slot['unit_expense'] + slot['unit_reward'])
-            return {'goods': slot['price'] * quantity, 'total': total}
+            unit_total = slot['price'] + slot['unit_expense'] + slot['unit_reward']
+            return {'product': slot['product'], 'unit_total': unit_total, 'goods': slot['price'] * quantity,
+                    'total': unit_total * quantity}
 
     def reserve(self, actor, name, slot_id, quantity):
         with self.db.transaction(write=True) as db:

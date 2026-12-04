@@ -6,8 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest.mock import Mock, call
 
-from bot import Conversation, money_input, number_input
+from bot import Conversation, PROFILE_DESCRIPTION, PROFILE_SHORT, Telegram, money, money_input, number_input
 from demo import LocalTelegram, run_demo
 from service import Purchases, RuleError
 from storage import Database
@@ -109,9 +110,23 @@ class PurchaseTests(unittest.TestCase):
 
     def test_chat_input(self):
         self.assertEqual(money_input('10,05'), 1005)
+        self.assertEqual((money(1005), money(12000)), ('10,05 ₽', '120 ₽'))
         for invalid in ('0', '-1', '1.5', 'чай'):
             with self.assertRaises(ValueError):
                 number_input(invalid)
+
+    def test_fill_only_empty_profile_fields(self):
+        tg = Telegram('test')
+        tg.call = Mock(side_effect=[{'description': ''}, True, {'short_description': 'Наш текст'}])
+        tg.fill_profile()
+        self.assertEqual(tg.call.call_args_list, [
+            call('getMyDescription'), call('setMyDescription', description=PROFILE_DESCRIPTION),
+            call('getMyShortDescription')])
+        tg.call = Mock(side_effect=[{'description': 'Наш текст'}, {'short_description': ''}, True])
+        tg.fill_profile()
+        self.assertEqual(tg.call.call_args_list, [
+            call('getMyDescription'), call('getMyShortDescription'),
+            call('setMyShortDescription', short_description=PROFILE_SHORT)])
 
     def test_end_to_end_offline(self):
         content, messages = run_demo(verbose=False)
@@ -119,6 +134,9 @@ class PurchaseTests(unittest.TestCase):
         self.assertEqual(rows[1][-4:], ['20,00', '240,00', '240,00', '0,00'])
         self.assertEqual(rows[-1][3:], ['6', '600,00', '60,00', '60,00', '720,00', '340,00', '380,00'])
         self.assertTrue(any(chat == 3 and 'Итоги рассчитаны' in text for chat, text in messages))
+        alice = [text for chat, text in messages if chat == 2]
+        self.assertTrue(any('Чай · закупка №1\n120 ₽ за 1 шт.' in text and 'Работа закупщика — 10 ₽' in text for text in alice))
+        self.assertTrue(any('Чай · 2 шт. × 120 ₽\nИтого — 240 ₽' in text for text in alice))
 
     def test_preview_does_not_change_settlement(self):
         self.reserve(2, 2)
